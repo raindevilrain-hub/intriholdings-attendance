@@ -21,7 +21,7 @@ from tkinter import ttk, messagebox, simpledialog
 from playwright.async_api import async_playwright
 
 APP_NAME = "인트리홀딩스 출근 자동 체크"
-APP_VERSION = "1.5.3"
+APP_VERSION = "1.5.9"
 CREDIT = "만든이: 도형이형"
 GITHUB_REPO = "raindevilrain-hub/intriholdings-attendance"  # owner/repo - 깃헙 릴리스에서 최신 버전을 확인한다
 # HTTP 헤더는 latin-1만 허용되어 한글 APP_NAME을 그대로 쓰면 UnicodeEncodeError가 난다.
@@ -65,14 +65,46 @@ COOKIE_DOMAIN_MARKER = "hiworks"
 DEBUG_DIR = APP_DIR / "debug"
 ACTIVITY_LOG = APP_DIR / "activity.log"
 
+_K32 = None
+
+
+def _append_line(path, text):
+    """파일 끝에 한 줄을 '원자적으로' 덧붙인다. Python의 open(..., 'a')는 Windows에서 '끝으로 이동 -> 쓰기' 두 단계라
+    여러 스레드/프로세스가 동시에 쓰면 서로의 줄을 덮어써서 기록이 빠진다 (실측: 6스레드 동시 쓰기에서 11% 유실).
+    FILE_APPEND_DATA만 요청하면 쓰기마다 OS가 끝에 붙여준다."""
+    data = text.encode("utf-8")
+    if os.name != "nt":
+        with open(path, "ab") as f:
+            f.write(data)
+        return
+    global _K32
+    if _K32 is None:
+        k = ctypes.WinDLL("kernel32", use_last_error=True)
+        k.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+                                  wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p]
+        k.CreateFileW.restype = ctypes.c_void_p
+        k.WriteFile.argtypes = [ctypes.c_void_p, ctypes.c_char_p, wintypes.DWORD,
+                                ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p]
+        k.WriteFile.restype = wintypes.BOOL
+        k.CloseHandle.argtypes = [ctypes.c_void_p]
+        _K32 = k
+    h = _K32.CreateFileW(str(path), 4, 7, None, 4, 128, None)
+    if h is None or h == ctypes.c_void_p(-1).value:
+        raise OSError(f"CreateFileW 실패 err={ctypes.get_last_error()}")
+    try:
+        n = wintypes.DWORD(0)
+        if not _K32.WriteFile(h, data, len(data), ctypes.byref(n), None) or n.value != len(data):
+            raise OSError(f"WriteFile 실패 err={ctypes.get_last_error()}")
+    finally:
+        _K32.CloseHandle(h)
+
 def _log(msg):
     """종료/출근 판단 근거를 남긴다. '왜 안 물어봤지?'를 추측이 아니라 기록으로 확인하기 위함.
     기록 실패가 본 기능을 건드리면 안 되므로 어떤 오류도 삼킨다."""
     try:
         if ACTIVITY_LOG.exists() and ACTIVITY_LOG.stat().st_size > 200_000:
             ACTIVITY_LOG.replace(ACTIVITY_LOG.with_suffix(".log.old"))
-        with open(ACTIVITY_LOG, "a", encoding="utf-8") as f:
-            f.write(f"{dt.datetime.now():%Y-%m-%d %H:%M:%S} {msg}\n")
+        _append_line(ACTIVITY_LOG, f"{dt.datetime.now():%Y-%m-%d %H:%M:%S} {msg}\n")
     except Exception:
         pass
 
@@ -100,6 +132,7 @@ DEFAULT = {
     "admin_pin_hash": None,
     "debug_show_browser": False,
     "shutdown_auto_checkout": False,  # 기본은 '물어보기'. 켜면 종료 시 묻지 않고 바로 퇴근 체크한다.
+    "auto_checkout_after_hour": 18,   # 이 시각(시) 이후에는 종료 시 묻지 않고 자동으로 퇴근 체크한다.
     "auto_checkin_enabled": True,     # 꺼지면 부팅 자동 출근 체크 자체를 하지 않는다 (수동 버튼은 그대로 동작).
     "shutdown_checkout_check_enabled": True,  # 꺼지면 종료 시 퇴근 체크를 아예 확인/처리하지 않는다.
     "auto_confirm_already_checked_in": False,  # 켜면 하이웍스가 이미 '출근' 상태일 때 묻지 않고 오늘 출근 완료로 기록한다.
@@ -200,6 +233,31 @@ def check_network(cfg, quick=False):
 
 def is_company_network(cfg, quick=False):
     return check_network(cfg, quick=quick) == "yes"
+
+
+NET_RECHECK_SEC = 180
+_NET_VERDICT = {"v": None, "ts": 0.0}
+
+
+def refresh_net_verdict():
+    """사내망 여부를 조회해 기억해 둔다. 조회 실패('unknown')는 이전에 알던 값을 지우지 않는다."""
+    v = check_network(load_config())
+    if v != "unknown":
+        _NET_VERDICT["v"] = v
+        _NET_VERDICT["ts"] = time.time()
+        _log_change("net_verdict", f"사내망 확인: {'사내망' if v == 'yes' else '사내망 아님'}")
+    return v
+
+
+def _net_verdict_loop(sleep=time.sleep, on_update=None):
+    while True:
+        try:
+            refresh_net_verdict()
+            if on_update:
+                on_update()
+        except Exception:
+            _log_exc("사내망 사전 확인")
+        sleep(NET_RECHECK_SEC)
 
 
 # ---------- 하이웍스 자동화 ----------
@@ -683,17 +741,19 @@ MB_TOPMOST = 0x00040000
 IDYES = 6
 
 CONFIRM_TIMEOUT_MS = 20000
+CHECKOUT_CONFIRM_TIMEOUT_MS = 30000
 IDTIMEOUT = 32000
 
-def _confirm_checkout_dialog(timeout_ms=CONFIRM_TIMEOUT_MS):
+def _confirm_checkout_dialog(timeout_ms=CHECKOUT_CONFIRM_TIMEOUT_MS):
     """퇴근 체크가 안 된 채 종료하려 할 때 붙잡는 팝업.
-    "yes"   = 퇴근 체크하고 종료
-    "no"    = 지금은 종료하지 않음 (창을 닫고 자리로 돌아감)
-    "away"  = 시간 안에 응답 없음. 자리에 사람이 없다는 뜻이므로 종료를 막지 않는다
-              (예약 재부팅/원격 종료가 밤새 취소되면 더 곤란하다)."""
+"yes"   = 퇴근 체크하고 종료
+"no"    = 지금은 종료하지 않음 (창을 닫고 자리로 돌아감)
+"away"  = 시간 안에 응답 없음. 자리에 사람이 없다는 뜻이므로 종료를 막지 않는다
+          (예약 재부팅/원격 종료가 밤새 취소되면 더 곤란하다)."""
     text = ("아직 퇴근 체크가 되어 있지 않습니다.\n\n"
             "예 → 하이웍스 퇴근 체크를 하고 컴퓨터를 종료합니다\n"
-            "아니오 → 종료를 취소합니다 (직접 퇴근 체크 후 다시 종료하세요)\n\n"
+            "아니오 → 종료를 취소합니다 (직접 퇴근 체크 후 다시 종료하세요)\n"
+            "　　　　※ Windows가 취소를 받아주지 않으면 그대로 꺼질 수 있습니다\n\n"
             f"{timeout_ms // 1000}초간 응답이 없으면 그대로 종료합니다.")
     r = _msgbox_timeout(text, "퇴근 체크를 먼저 해주세요", MB_YESNO | MB_ICONQUESTION, timeout_ms)
     if r == IDYES:
@@ -720,13 +780,13 @@ def _notify_checkout_success(info):
     # 성공은 실패보다 훨씬 짧게 보여준다 - "됐다"는 확인만 주고 종료를 오래 붙잡지 않는다.
     _msgbox_timeout(
         f"{info}\n\n잠시 후 컴퓨터가 종료됩니다.",
-        "퇴근 체크 완료", MB_ICONINFORMATION, timeout_ms=4000)
+        "퇴근 체크 완료", MB_ICONINFORMATION, timeout_ms=3000)
 
 def _notify_checkout_failed(info):
     _msgbox_timeout(
         f"퇴근 체크에 실패했습니다.\n사유: {info}\n\n"
         "컴퓨터는 그대로 종료됩니다. 하이웍스에서 직접 확인해 주세요.",
-        "퇴근 체크 실패", MB_ICONWARNING)
+        "퇴근 체크 실패", MB_ICONWARNING, timeout_ms=10000)
 
 def _notify_checkin_failed(info):
     # 이 알림도 스스로 닫혀야 한다: 백그라운드 스레드가 여기서 멈춰 있으면 날짜가 바뀌어도
@@ -947,40 +1007,64 @@ def _open_status_window():
 
 def _shutdown_decision(cfg):
     """종료 시점에 바로 꺼도 되는지, 퇴근 체크를 물어야 하는지(ASK) 판단.
-    Win32 API에 손대지 않는 순수 로직이라 가짜 설정값으로 그대로 테스트할 수 있다.
-    시간 문턱은 두지 않는다 - 조퇴든 뭐든 퇴근 체크가 안 된 채로 끄려 하면 몇 시든 물어봐야
-    누락이 조용히 생기지 않는다.
-    어떤 결과도 래치(영구 허용)하지 않는다 — 인터넷이 잠깐 끊기거나 IP 조회가 한 번 틀렸을 뿐일 수 있고,
-    퇴근 여부도 그때그때 바뀌는데 래치해버리면 그날 남은 시간 동안 확인이 영영 안 뜬다."""
+Win32 API에 손대지 않는 순수 로직이라 가짜 설정값으로 그대로 테스트할 수 있다.
+시간 문턱은 두지 않는다 - 조퇴든 뭐든 퇴근 체크가 안 된 채로 끄려 하면 몇 시든 물어봐야
+누락이 조용히 생기지 않는다.
+어떤 결과도 래치(영구 허용)하지 않는다 — 인터넷이 잠깐 끊기거나 IP 조회가 한 번 틀렸을 뿐일 수 있고,
+퇴근 여부도 그때그때 바뀌는데 래치해버리면 그날 남은 시간 동안 확인이 영영 안 뜬다.
+네트워크는 만지지 않는다(미리 확인해 둔 값만 본다) - 종료 질의에는 몇 초 안에 답해야 해서다.
+사내망인지 '모르는' 상태도 ASK다: 모르는데 통과시키면 그게 바로 '묻지 않고 꺼짐'이다.
+(ASK일 때 '물어볼지/묻지 않고 자동으로 퇴근 체크할지'는 _auto_checkout_now가 정한다.)"""
     if not cfg.get("shutdown_checkout_check_enabled", True):
         return "FEATURE_OFF"
-    net = check_network(cfg, quick=True)
-    if net == "no":
+    if not cfg.get("office_public_ip") or _NET_VERDICT["v"] == "no":
         return "OFF_NETWORK"
-    if net == "unknown":
-        return "NET_UNKNOWN"
     if already_checked_out_today():
         return "ALREADY_DONE"
     return "ASK"
 
 
+def _now_hour():
+    return dt.datetime.now().hour
+
+
+def _auto_checkout_now(cfg):
+    """종료 질의가 ASK일 때, 물어보지 않고 바로 퇴근 체크할 상황인가.
+    옵션이 켜져 있고 + 설정한 시각(기본 18시) 이후이고 + 오늘 출근 기록이 있을 때만.
+    그 전(낮 재시작/시험/조퇴)이나 출근 기록이 없을 때는 자동으로 퇴근 처리하지 않고 물어본다.
+    (종료와 재시작은 Windows가 구분해 알려주지 않아서, 설정 시각 이후의 재시작도 '종료'로 취급된다.)"""
+    try:
+        after = int(cfg.get("auto_checkout_after_hour", 18))
+    except (TypeError, ValueError):
+        after = 18
+    return bool(cfg.get("shutdown_auto_checkout")) and _now_hour() >= after and already_checked_in_today()
+
+
 def _set_block_reason(hwnd, text):
     """Windows 종료 화면('앱이 종료를 막고 있습니다')에 보일 안내 문구를 등록(text)/해제(None)한다.
-    종료 화면이 앱이 띄운 팝업을 가릴 수 있어서, 사용자가 무엇을 해야 하는지 그 화면에서 알려준다."""
+종료 화면이 앱이 띄운 팝업을 가릴 수 있어서, 사용자가 무엇을 해야 하는지 그 화면에서 알려준다.
+성공 여부를 돌려준다(기록용)."""
     try:
         u = ctypes.windll.user32
         u.ShutdownBlockReasonCreate.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
         u.ShutdownBlockReasonDestroy.argtypes = [ctypes.c_void_p]
         if text:
-            u.ShutdownBlockReasonCreate(hwnd, text)
-        else:
-            u.ShutdownBlockReasonDestroy(hwnd)
+            return bool(u.ShutdownBlockReasonCreate(hwnd, text))
+        return bool(u.ShutdownBlockReasonDestroy(hwnd))
     except Exception:
-        pass
+        return False
+
+
+BLOCK_SYNC_MS = 15000
+BLOCK_TEXT = "퇴근 체크가 아직 안 되어 있습니다. [취소]를 누르고 질문창에서 선택해 주세요."
+BLOCK_TEXT_AUTO = "퇴근 체크를 자동으로 하는 중입니다. 잠시만 기다려 주세요."
+HOLD_MAX_SEC = 120
+REISSUE_WAIT_SEC = 25
 
 BOOT_NET_WAIT_SEC = 300     # 부팅 직후엔 Wi-Fi/랜이 아직 안 붙었을 수 있어 최대 5분까지 기다린다
 BOOT_NET_POLL_SEC = 10
 BOOT_CHECKIN_TRIES = 3
+AUTO_CHECKIN_EARLIEST = dt.time(7, 30)   # 자동 출근 체크는 이 시각 이전엔 하지 않는다 (PC를 켜둔 채 자정을 넘기면 0시에 출근이 찍히던 문제)
 BOOT_RETRY_GAP_SEC = 20
 
 DAILY_POLL_SEC = 600
@@ -1020,6 +1104,15 @@ def _boot_checkin_worker(sleep=time.sleep):
     cfg = load_config()
     if not cfg.get("auto_checkin_enabled", True):
         _log_change("boot", "자동 출근 체크: 꺼져 있어 건너뜀")
+        return
+    # 토요일(5)/일요일(6)은 자동 출근 체크를 하지 않는다. 수동 '지금 출근 체크'는 그대로 쓸 수 있다.
+    if dt.datetime.now().weekday() >= 5:
+        _log_change("boot", "자동 출근 체크 건너뜀: 주말(토/일)")
+        return
+    # 10분마다 도는 루프라서 07:30이 지나면 자동으로 다음 바퀴에 출근 체크가 된다(07:30~07:40 사이).
+    # 수동 '지금 출근 체크' 버튼은 이 함수를 거치지 않으므로 시각 제한이 없다.
+    if dt.datetime.now().time() < AUTO_CHECKIN_EARLIEST:
+        _log_change("boot", "자동 출근 체크 건너뜀: %s 이전에는 하지 않음" % AUTO_CHECKIN_EARLIEST.strftime("%H:%M"))
         return
     # 10분마다 도는 정상 경로라 같은 이유는 한 번만 기록한다(_log_change). 이유를 안 남기면
     # '왜 오늘 출근 체크가 안 돌았지?'를 나중에 알 방법이 없다.
@@ -1118,14 +1211,31 @@ def watch_shutdown():
     user32.DispatchMessageW.argtypes = [ctypes.c_void_p]
     user32.DispatchMessageW.restype = ctypes.c_ssize_t
     user32.PostQuitMessage.argtypes = [ctypes.c_int]
+    user32.PostMessageW.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_size_t, ctypes.c_size_t]
+    user32.SetTimer.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint, ctypes.c_void_p]
+    user32.SetTimer.restype = ctypes.c_size_t
+    user32.SetLayeredWindowAttributes.argtypes = [ctypes.c_void_p, wintypes.DWORD, ctypes.c_ubyte, wintypes.DWORD]
+    user32.IsWindowVisible.argtypes = [ctypes.c_void_p]
+    user32.PeekMessageW.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint, ctypes.c_uint, ctypes.c_uint]
+    user32.PeekMessageW.restype = wintypes.BOOL
+    user32.MsgWaitForMultipleObjects.argtypes = [wintypes.DWORD, ctypes.c_void_p, wintypes.BOOL, wintypes.DWORD, wintypes.DWORD]
+    user32.MsgWaitForMultipleObjects.restype = wintypes.DWORD
 
     WM_QUERYENDSESSION = 0x0011
     WM_ENDSESSION = 0x0016
     WM_CLOSE = 0x0010
     WM_DESTROY = 0x0002
+    WM_TIMER = 0x0113
+    WM_QUIT = 0x0012
+    PM_REMOVE = 0x0001
+    QS_ALLINPUT = 0x04FF
+    WM_APP_SYNC = 0x8001
+    SYNC_TIMER_ID = 1
     ENDSESSION_CLOSEAPP = 0x00000001
     ENDSESSION_CRITICAL = 0x40000000
     ENDSESSION_LOGOFF = 0x80000000
+    WS_POPUP, WS_VISIBLE = 0x80000000, 0x10000000
+    WS_EX_TOOLWINDOW, WS_EX_NOACTIVATE, WS_EX_LAYERED, WS_EX_TRANSPARENT = 0x80, 0x08000000, 0x80000, 0x20
 
     # LRESULT는 64비트에서 8바이트다 (c_long으로 두면 잘린다).
     WNDPROC = ctypes.WINFUNCTYPE(
@@ -1160,10 +1270,103 @@ def watch_shutdown():
 
     allow = {"value": False}
     busy = {"value": False}
+    reason = {"on": False, "text": None}
+    ending = {"v": False}
+
+    def sync_block_reason(hwnd):
+        """'지금 종료하면 막아야 하는 상태'인 동안에는 종료 방지 안내문구를 '미리' 걸어 두고, 아니면 푼다.
+Windows는 보이는 최상위 창도, 미리 등록된 안내문구도 없는 프로그램이 종료를 취소(FALSE)하거나 5초 넘게
+답하면 기다리지 않고 그냥 강제 종료한다(공식 문서). 종료 질의가 온 '뒤에' 등록해서는 늦다.
+이 API는 창을 만든 스레드에서만 부를 수 있어서(다른 스레드는 ERROR_ACCESS_DENIED) 다른 스레드는
+WM_APP_SYNC로 부탁한다."""
+        cfg_now = load_config()
+        want = not allow["value"] and _shutdown_decision(cfg_now) == "ASK"
+        auto = want and _auto_checkout_now(cfg_now)
+        text = (BLOCK_TEXT_AUTO if auto else BLOCK_TEXT) if want else None
+        if want != reason["on"] or text != reason["text"]:
+            ok = _set_block_reason(hwnd, text)
+            if ok:
+                reason["on"] = want
+                reason["text"] = text
+            _log_change("block_reason",
+                        f"종료 방지 안내문구 {'등록' if want else '해제'}{' (자동 퇴근 모드)' if auto else ''} {'성공' if ok else '실패'}")
+
+    def allow_for(sec):
+        """다음 종료 질의를 잠깐만 통과시킨다. 영구히 열어두면, 그 종료가 취소됐을 때 그날은 다시 안 묻는다."""
+        allow["value"] = True
+        t = threading.Timer(sec, lambda: allow.__setitem__("value", False))
+        t.daemon = True
+        t.start()
+
+    def pump_until(done, max_sec):
+        """창 스레드가 '응답 없음'으로 보이지 않게 메시지를 계속 처리하면서 done이 될 때까지 기다린다.
+Windows는 메시지를 안 처리하는 프로그램은 자동 종료하지만, 메시지에 계속 답하면서 종료 질의 응답만
+'미루는' 프로그램은 오래 기다려 준다 (이 PC의 종료 기록: Outlook이 24초를 미뤄도 기다렸다).
+반대로 '거부(FALSE)'는 Word/Excel/이 앱 모두 몇 초 뒤 그냥 무시되고 종료가 진행됐다."""
+        m = MSG()
+        t_end = time.time() + max_sec
+        t_beat = time.time()
+        beats = 0
+        while not done.is_set():
+            if time.time() >= t_end:
+                return False
+            user32.MsgWaitForMultipleObjects(0, None, False, 100, QS_ALLINPUT)
+            while user32.PeekMessageW(ctypes.byref(m), None, 0, 0, PM_REMOVE):
+                if m.message == WM_QUIT:
+                    user32.PostQuitMessage(int(m.wParam))
+                    _log("  프로그램 종료 요청을 받아 보류를 끝냄")
+                    return True
+                user32.TranslateMessage(ctypes.byref(m))
+                user32.DispatchMessageW(ctypes.byref(m))
+            if time.time() - t_beat >= 1:
+                beats += 1
+                t_beat += 1
+                _log(f"  응답 보류 중 +{beats}초")
+        return True
+
+    def ask_and_finish(cfg, outcome, done):
+        """안내창을 띄우고 답에 따라 마무리한다. Windows의 종료 질의에 대한 응답은 이 일이 끝날 때까지 보류돼 있다."""
+        outcome["ret"] = 1
+        try:
+            if _auto_checkout_now(cfg):
+                outcome["answer"] = "yes"
+                _log(f"  자동 퇴근 체크로 진행 ({cfg.get('auto_checkout_after_hour', 18)}시 이후라 묻지 않음)")
+            else:
+                outcome["answer"] = _confirm_checkout_dialog()
+            _log(f"  응답={outcome['answer']}")
+            if outcome["answer"] == "yes":
+                ok, info = run_attend("checkout", headless=not cfg.get("debug_show_browser", False))
+                _log(f"  퇴근 체크 결과 ok={ok} {info}")
+                if ok:
+                    _notify_checkout_success(info)
+                else:
+                    _notify_checkout_failed(info)
+            if outcome["answer"] == "no":
+                outcome["ret"] = 0
+            else:
+                allow_for(60)
+        except Exception:
+            _log_exc("종료 안내 처리")
+            allow_for(600)
+            outcome["ret"] = 1
+        finally:
+            done.set()
+
+    def reissue_if_still_running(cfg):
+        """통과(TRUE)로 답했는데도 세션이 안 끝나면 - 사용자가 Windows 종료 화면에서 [취소]를 눌러 둔 경우 등 -
+사용자가 '예'로 고른 종료를 우리가 다시 건다."""
+        def run():
+            time.sleep(REISSUE_WAIT_SEC)
+            if not ending["v"]:
+                _log("  종료가 진행되지 않아 다시 요청함")
+                shutdown_now(delay=int(cfg.get("shutdown_delay", 2)))
+        threading.Thread(target=run, name="종료 재요청", daemon=True).start()
 
     def on_query_end_session(hwnd, lparam):
+        t0 = time.time()
         _log(f"종료 질의 lparam=0x{lparam:08X} allow={allow['value']} busy={busy['value']}")
         if allow["value"]:
+            sync_block_reason(hwnd)
             return 1
         if busy["value"]:
             return 0
@@ -1174,54 +1377,34 @@ def watch_shutdown():
         if lparam & (ENDSESSION_CLOSEAPP | ENDSESSION_CRITICAL):
             return 1
 
-        # 네트워크를 보기 전에 먼저 안내 문구를 걸어둔다 (조회에 몇 초 걸릴 수 있다).
-        _set_block_reason(hwnd, "퇴근 체크 여부를 확인 중입니다. 잠시만 기다려 주세요.")
+        cfg = load_config()
+        decision = _shutdown_decision(cfg)
+        _log(f"  판단={decision} (사내망={_NET_VERDICT['v']}, 창 보임={bool(user32.IsWindowVisible(hwnd))}, "
+             f"안내문구={'걸림' if reason['on'] else '없음'}, 자동퇴근={'예' if _auto_checkout_now(cfg) else '아니오'}, "
+             f"소요 {int((time.time() - t0) * 1000)}ms)")
+        if decision != "ASK":
+            sync_block_reason(hwnd)
+            return 1
+
+        busy["value"] = True
+        outcome = {"ret": 1, "answer": None}
         try:
-            cfg = load_config()
-            decision = _shutdown_decision(cfg)
-            _log(f"  판단={decision}")
-
-            # OFF_NETWORK도 래치하지 않는다: 한 번 사내망이 아니라고 나왔다고 그날 종료를 영영 통과시키면,
-            # 일시적인 IP 조회 오류 하나로 그날 퇴근 확인이 통째로 사라진다.
-            if decision in ("OFF_NETWORK", "NET_UNKNOWN", "ALREADY_DONE", "FEATURE_OFF"):
+            sync_block_reason(hwnd)
+            done = threading.Event()
+            threading.Thread(target=ask_and_finish, args=(cfg, outcome, done),
+                             name="종료 안내", daemon=True).start()
+            _log(f"  질문창을 띄우고 종료 질의 응답을 보류함 (종료 방지 안내문구 {'있음' if reason['on'] else '없음'})")
+            if not pump_until(done, HOLD_MAX_SEC):
+                _log(f"  보류 한도({HOLD_MAX_SEC}초)를 넘겨 통과시킴")
+                allow_for(60)
                 return 1
-
-            # 퇴근 미체크 상태. 정책: "체크될 때까지 매번 다시 물어본다" - 한 번 거절했다고
-            # 다음 종료 시도부터 묻지 않으면, 결국 퇴근 체크 없이 넘어가는 날이 생긴다.
-            busy["value"] = True
-            if cfg.get("shutdown_auto_checkout"):
-                answer = "yes"  # 관리자 설정: 묻지 않고 바로 처리
-            else:
-                _set_block_reason(hwnd, "퇴근 체크가 아직 안 되어 있습니다. 화면이 멈춘 것처럼 보이면 [취소]를 누르고 안내창에서 선택해 주세요.")
-                answer = _confirm_checkout_dialog()
-            _log(f"  응답={answer}")
-
-            if answer == "away":
-                # 자리에 사람이 없다 -> 이번 종료는 막지 않는다 (예약 재부팅이 밤새 취소되면 안 된다).
-                # allow를 영구히 세우지는 않는다 - 다음에 또 종료를 시도하면 그때도 다시 물어본다.
-                busy["value"] = False
-                return 1
-
-            if answer == "yes":
-                _set_block_reason(hwnd, "하이웍스 퇴근 체크 중입니다. 끝나면 자동으로 종료됩니다. 잠시만 기다려 주세요.")
-                ok, info = run_attend("checkout", headless=not cfg.get("debug_show_browser", False))
-                _log(f"  퇴근 체크 결과 ok={ok} {info}")
-                if ok:
-                    _notify_checkout_success(info)
-                else:
-                    _notify_checkout_failed(info)
-                # 이 종료 요청은 우리가 붙잡아 취소된 상태이므로, 사용자가 고른 대로 우리가 다시 건다.
-                allow["value"] = True
-                busy["value"] = False
-                shutdown_now(delay=int(cfg.get("shutdown_delay", 2)))
-                return 0
-
-            # "아니오": 이번 종료는 취소하고 퇴근 체크를 하도록 유도한다.
-            # 다음에 다시 종료를 눌러도 퇴근 체크가 안 되어 있으면 또 물어본다.
-            busy["value"] = False
-            return 0
         finally:
-            _set_block_reason(hwnd, None)
+            busy["value"] = False
+            sync_block_reason(hwnd)
+
+        if outcome["answer"] in ("yes", "away"):
+            reissue_if_still_running(cfg)
+        return outcome["ret"]
 
     def proc(hwnd, msg, wparam, lparam):
         if msg == WM_QUERYENDSESSION:
@@ -1233,15 +1416,27 @@ def watch_shutdown():
                 return ret
             except Exception as e:
                 _log(f"  -> 예외로 통과: {e!r}")
-                allow["value"] = True
+                allow_for(600)
                 busy["value"] = False
-                try: _set_block_reason(hwnd, None)
-                except Exception: pass
+                try:
+                    if _set_block_reason(hwnd, None):
+                        reason["on"] = False
+                except Exception:
+                    pass
                 return 1
+
+        if msg == WM_APP_SYNC or (msg == WM_TIMER and wparam == SYNC_TIMER_ID):
+            try:
+                sync_block_reason(hwnd)
+            except Exception:
+                _log_exc("종료 방지 안내문구 동기화")
+            return 0
 
         if msg == WM_ENDSESSION:
             # wParam이 0이 아니면 Windows가 세션을 실제로 끝낸다(종료/재시작/로그오프 확정). 0이면 누가 취소한 것.
-            _log(f"세션 종료 {'확정' if wparam else '취소됨'} (WM_ENDSESSION lparam=0x{lparam:08X})")
+            ending["v"] = bool(wparam)
+            _log(f"세션 종료 {'확정' if wparam else '취소됨'} (WM_ENDSESSION lparam=0x{lparam:08X}, "
+                 f"오늘 퇴근 기록={'있음' if already_checked_out_today() else '없음'})")
             return 0
 
         if msg == WM_TRAY:
@@ -1302,10 +1497,13 @@ def watch_shutdown():
 
     user32.RegisterClassW(ctypes.byref(wc))
     hwnd = user32.CreateWindowExW(
-        0, cls, APP_NAME, 0,      # dwExStyle, 클래스, 창 제목, dwStyle
-        0, 0, 0, 0,               # x, y, 너비, 높이 (화면에 안 보이는 창)
-        None, None, inst, None    # 부모, 메뉴, hInstance, lpParam
+        WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT, cls, APP_NAME,
+        WS_POPUP | WS_VISIBLE,
+        0, 0, 1, 1,
+        None, None, inst, None
     )
+    user32.SetLayeredWindowAttributes(hwnd, 0, 0, 2)
+    user32.SetTimer(hwnd, SYNC_TIMER_ID, BLOCK_SYNC_MS, None)
 
     _tray_add(hwnd, _tray_tip())
     _log(f"감시기 시작 v{APP_VERSION} pid={os.getpid()}")
@@ -1313,6 +1511,15 @@ def watch_shutdown():
         _clean_relay_copies()  # 직전 자동 업데이트가 남긴 설치 파일 정리
     except Exception:
         pass
+
+    try:
+        sync_block_reason(hwnd)
+    except Exception:
+        _log_exc("종료 방지 안내문구 최초 설정")
+
+    threading.Thread(target=_net_verdict_loop,
+                     kwargs={"on_update": lambda: user32.PostMessageW(hwnd, WM_APP_SYNC, 0, 0)},
+                     daemon=True).start()
 
     # 부팅 시 자동 출근 체크: 성공하면 알림 없이 넘어가고(미니멀 UI), 끝내 실패했을 때만 알린다.
     # 별도 스레드로 돌려서 메시지 루프가 바로 시작되게 한다 (종료 질의에 즉시 답해야 하므로).
@@ -1453,6 +1660,8 @@ def _status_pill(parent, label, done, on_mark=None):
         link.bind("<Button-1>", lambda e: on_mark())
 
 AUTO_MINIMIZE_MS = 2500
+STATUS_REFRESH_MS = 5000
+STATUS_MUTEX_NAME = "Local\\IntriHoldingsAttendanceStatusWindow"
 
 def main_window(auto_minimize=True):
     """한 화면에서 전부 처리한다.
@@ -1526,11 +1735,24 @@ def main_window(auto_minimize=True):
 
     # ---- 가운데: 오늘 상태 + 네트워크 ----
     status_holder = ttk.Frame(frm, style="Card.TFrame"); status_holder.pack(fill="x")
+    shown = {"v": None}
     def redraw_status():
         for w in status_holder.winfo_children(): w.destroy()
-        _status_pill(status_holder, "오늘 출근", already_checked_in_today(), on_mark=lambda: mark_done("checkin"))
-        _status_pill(status_holder, "오늘 퇴근", already_checked_out_today(), on_mark=lambda: mark_done("checkout"))
+        cin, cout = already_checked_in_today(), already_checked_out_today()
+        shown["v"] = (cin, cout)
+        _status_pill(status_holder, "오늘 출근", cin, on_mark=lambda: mark_done("checkin"))
+        _status_pill(status_holder, "오늘 퇴근", cout, on_mark=lambda: mark_done("checkout"))
     redraw_status()
+
+    def refresh_if_changed():
+        """자동 출근 체크/트레이/다른 창에서 기록이 바뀌어도 이 창이 옛 상태('미완료')로 굳어 있지 않게 한다."""
+        try:
+            if (already_checked_in_today(), already_checked_out_today()) != shown["v"]:
+                redraw_status()
+            root.after(STATUS_REFRESH_MS, refresh_if_changed)
+        except Exception:
+            pass
+    root.after(STATUS_REFRESH_MS, refresh_if_changed)
 
     def mark_done(kind):
         """하이웍스(휴대폰 등)에서 직접 출/퇴근 체크를 했을 때, 이 프로그램의 기록만 '완료'로 맞춘다.
@@ -1801,10 +2023,20 @@ def admin_panel(parent):
               style="Hint.TLabel", wraplength=340).pack(anchor="w", pady=(0, 10))
 
     auto_checkout_var = tk.BooleanVar(value=cfg.get("shutdown_auto_checkout", False))
-    ttk.Checkbutton(frm, text="종료 시 묻지 않고 바로 퇴근 체크 (기본: 물어보기)",
+    ttk.Checkbutton(frm, text="퇴근 시각 이후 종료하면 묻지 않고 자동 퇴근 체크",
                     variable=auto_checkout_var).pack(anchor="w")
-    ttk.Label(frm, text="위 '퇴근 체크 확인 사용'이 켜져 있을 때만 적용됩니다",
-              style="Hint.TLabel", wraplength=340).pack(anchor="w", pady=(0, 18))
+    hour_row = ttk.Frame(frm, style="Card.TFrame"); hour_row.pack(anchor="w", pady=(2, 0))
+    try:
+        hour_start = int(cfg.get("auto_checkout_after_hour", 18))
+    except (TypeError, ValueError):
+        hour_start = 18
+    hour_var = tk.IntVar(value=hour_start)
+    ttk.Label(hour_row, text="퇴근 시각:", style="Hint.TLabel").pack(side="left")
+    hour_box = ttk.Spinbox(hour_row, from_=0, to=23, width=3, textvariable=hour_var)
+    hour_box.pack(side="left", padx=(4, 4))
+    ttk.Label(hour_row, text="시 이후 (그 전에 종료하면 물어봅니다)", style="Hint.TLabel").pack(side="left")
+    ttk.Label(frm, text="'퇴근 체크 확인 사용'이 켜져 있고, 오늘 출근 기록이 있을 때만 적용됩니다. 재시작도 '종료'로 취급되니 퇴근 시각 이후에 재시작하면 그때 퇴근 처리됩니다.",
+              style="Hint.TLabel", wraplength=340).pack(anchor="w", pady=(2, 18))
 
     debug_var = tk.BooleanVar(value=cfg.get("debug_show_browser", False))
     ttk.Checkbutton(frm, text="자동화 실행 시 브라우저 창 표시 (디버그용)", variable=debug_var).pack(anchor="w", pady=(0, 18))
@@ -1851,6 +2083,10 @@ def admin_panel(parent):
         c = load_config()
         c["debug_show_browser"] = debug_var.get()
         c["shutdown_auto_checkout"] = auto_checkout_var.get()
+        try:
+            c["auto_checkout_after_hour"] = max(0, min(23, int(hour_var.get())))
+        except (tk.TclError, ValueError):
+            c["auto_checkout_after_hour"] = 18
         c["auto_checkin_enabled"] = checkin_enabled_var.get()
         c["shutdown_checkout_check_enabled"] = checkout_check_var.get()
         save_config(c)
@@ -2309,6 +2545,42 @@ def uninstall_app(silent=False, relay=False):
     return not leftovers
 
 
+_STATUS_MUTEX = None
+
+
+def _activate_status_window(wait_sec=3):
+    """이미 떠 있는 상태 창을 (최소화돼 있으면 복원해서) 앞으로 가져온다."""
+    u = ctypes.windll.user32
+    u.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
+    u.FindWindowW.restype = ctypes.c_void_p
+    u.ShowWindow.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    u.SetForegroundWindow.argtypes = [ctypes.c_void_p]
+    end = time.time() + wait_sec
+    while True:
+        h = u.FindWindowW("TkTopLevel", APP_NAME)
+        if h:
+            u.ShowWindow(h, 9)
+            u.SetForegroundWindow(h)
+            return True
+        if time.time() >= end:
+            return False
+        time.sleep(0.3)
+
+
+def _acquire_status_instance():
+    """내가 첫 번째 상태 창이면 True. 이미 있으면 그 창을 앞으로 가져오고 False(= 나는 그냥 끝낸다)."""
+    global _STATUS_MUTEX
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    k.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
+    k.CreateMutexW.restype = ctypes.c_void_p
+    h = k.CreateMutexW(None, False, STATUS_MUTEX_NAME)
+    if h and ctypes.get_last_error() == 183:
+        _activate_status_window()
+        return False
+    _STATUS_MUTEX = h
+    return True
+
+
 # ---------- 진입점 ----------
 
 def main():
@@ -2328,9 +2600,13 @@ def main():
     elif cmd == "uninstall":
         sys.exit(0 if uninstall_app(silent=silent, relay="/relay" in args) else 1)
     elif cmd == "setup":
+        if not _acquire_status_instance():
+            sys.exit(0)
         _ensure_watcher_running()
         setup_gui()
     elif cmd == "status":
+        if not _acquire_status_instance():
+            sys.exit(0)
         _ensure_watcher_running()
         status_window()
     elif cmd == "checkin":
