@@ -21,7 +21,7 @@ from tkinter import ttk, messagebox, simpledialog
 from playwright.async_api import async_playwright
 
 APP_NAME = "인트리홀딩스 출근 자동 체크"
-APP_VERSION = "1.5.8"
+APP_VERSION = "1.5.9"
 CREDIT = "만든이: 도형이형"
 GITHUB_REPO = "raindevilrain-hub/intriholdings-attendance"  # owner/repo - 깃헙 릴리스에서 최신 버전을 확인한다
 # HTTP 헤더는 latin-1만 허용되어 한글 APP_NAME을 그대로 쓰면 UnicodeEncodeError가 난다.
@@ -1104,6 +1104,10 @@ def _boot_checkin_worker(sleep=time.sleep):
     cfg = load_config()
     if not cfg.get("auto_checkin_enabled", True):
         _log_change("boot", "자동 출근 체크: 꺼져 있어 건너뜀")
+        return
+    # 토요일(5)/일요일(6)은 자동 출근 체크를 하지 않는다. 수동 '지금 출근 체크'는 그대로 쓸 수 있다.
+    if dt.datetime.now().weekday() >= 5:
+        _log_change("boot", "자동 출근 체크 건너뜀: 주말(토/일)")
         return
     # 10분마다 도는 루프라서 07:30이 지나면 자동으로 다음 바퀴에 출근 체크가 된다(07:30~07:40 사이).
     # 수동 '지금 출근 체크' 버튼은 이 함수를 거치지 않으므로 시각 제한이 없다.
