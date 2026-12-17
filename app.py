@@ -21,7 +21,7 @@ from tkinter import ttk, messagebox, simpledialog
 from playwright.async_api import async_playwright
 
 APP_NAME = "인트리홀딩스 출근 자동 체크"
-APP_VERSION = "1.5.7"
+APP_VERSION = "1.5.8"
 CREDIT = "만든이: 도형이형"
 GITHUB_REPO = "raindevilrain-hub/intriholdings-attendance"  # owner/repo - 깃헙 릴리스에서 최신 버전을 확인한다
 # HTTP 헤더는 latin-1만 허용되어 한글 APP_NAME을 그대로 쓰면 UnicodeEncodeError가 난다.
@@ -1064,6 +1064,7 @@ REISSUE_WAIT_SEC = 25
 BOOT_NET_WAIT_SEC = 300     # 부팅 직후엔 Wi-Fi/랜이 아직 안 붙었을 수 있어 최대 5분까지 기다린다
 BOOT_NET_POLL_SEC = 10
 BOOT_CHECKIN_TRIES = 3
+AUTO_CHECKIN_EARLIEST = dt.time(7, 30)   # 자동 출근 체크는 이 시각 이전엔 하지 않는다 (PC를 켜둔 채 자정을 넘기면 0시에 출근이 찍히던 문제)
 BOOT_RETRY_GAP_SEC = 20
 
 DAILY_POLL_SEC = 600
@@ -1103,6 +1104,11 @@ def _boot_checkin_worker(sleep=time.sleep):
     cfg = load_config()
     if not cfg.get("auto_checkin_enabled", True):
         _log_change("boot", "자동 출근 체크: 꺼져 있어 건너뜀")
+        return
+    # 10분마다 도는 루프라서 07:30이 지나면 자동으로 다음 바퀴에 출근 체크가 된다(07:30~07:40 사이).
+    # 수동 '지금 출근 체크' 버튼은 이 함수를 거치지 않으므로 시각 제한이 없다.
+    if dt.datetime.now().time() < AUTO_CHECKIN_EARLIEST:
+        _log_change("boot", "자동 출근 체크 건너뜀: %s 이전에는 하지 않음" % AUTO_CHECKIN_EARLIEST.strftime("%H:%M"))
         return
     # 10분마다 도는 정상 경로라 같은 이유는 한 번만 기록한다(_log_change). 이유를 안 남기면
     # '왜 오늘 출근 체크가 안 돌았지?'를 나중에 알 방법이 없다.
