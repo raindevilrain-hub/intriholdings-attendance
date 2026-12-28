@@ -21,7 +21,7 @@ from tkinter import ttk, messagebox, simpledialog
 from playwright.async_api import async_playwright
 
 APP_NAME = "인트리홀딩스 출근 자동 체크"
-APP_VERSION = "1.5.9"
+APP_VERSION = "1.5.10"
 CREDIT = "만든이: 도형이형"
 GITHUB_REPO = "raindevilrain-hub/intriholdings-attendance"  # owner/repo - 깃헙 릴리스에서 최신 버전을 확인한다
 # HTTP 헤더는 latin-1만 허용되어 한글 APP_NAME을 그대로 쓰면 UnicodeEncodeError가 난다.
@@ -1067,6 +1067,94 @@ BOOT_CHECKIN_TRIES = 3
 AUTO_CHECKIN_EARLIEST = dt.time(7, 30)   # 자동 출근 체크는 이 시각 이전엔 하지 않는다 (PC를 켜둔 채 자정을 넘기면 0시에 출근이 찍히던 문제)
 BOOT_RETRY_GAP_SEC = 20
 
+# 자동 출근 체크를 하지 않는 공휴일(대체공휴일 포함). 근로자의 날/제헌절은 해마다 쉬는지가 달라 기본 목록에는 없다.
+# 이 목록에 없는 날(임시공휴일, 근로자의 날, 회사 휴무 등)은 설정 폴더의 holidays.txt 에 한 줄에 하나씩
+# YYYY-MM-DD 로 적으면 된다 (# 뒤는 메모). 목록은 2028년까지이고, 그 이후에는 업데이트로 갱신해야 한다.
+HOLIDAYS_BUILTIN = frozenset((
+    # 2026
+    "2026-01-01",  # 신정연휴
+    "2026-02-16",  # 설날 전날
+    "2026-02-17",  # 설날
+    "2026-02-18",  # 설날 다음날
+    "2026-03-01",  # 삼일절
+    "2026-03-02",  # 삼일절 대체 휴일
+    "2026-05-05",  # 어린이날
+    "2026-05-24",  # 부처님오신날
+    "2026-05-25",  # 부처님오신날 대체 휴일
+    "2026-06-03",  # 지방선거일
+    "2026-06-06",  # 현충일
+    "2026-08-15",  # 광복절
+    "2026-08-17",  # 광복절 대체 휴일
+    "2026-09-24",  # 추석 전날
+    "2026-09-25",  # 추석
+    "2026-09-26",  # 추석 다음날
+    "2026-10-03",  # 개천절
+    "2026-10-05",  # 개천절 대체 휴일
+    "2026-10-09",  # 한글날
+    "2026-12-25",  # 기독탄신일
+    # 2027
+    "2027-01-01",  # 신정연휴
+    "2027-02-06",  # 설날 전날
+    "2027-02-07",  # 설날
+    "2027-02-08",  # 설날 다음날
+    "2027-02-09",  # 설날 대체 휴일
+    "2027-03-01",  # 삼일절
+    "2027-05-05",  # 어린이날
+    "2027-05-13",  # 부처님오신날
+    "2027-06-06",  # 현충일
+    "2027-08-15",  # 광복절
+    "2027-08-16",  # 광복절 대체 휴일
+    "2027-09-14",  # 추석 전날
+    "2027-09-15",  # 추석
+    "2027-09-16",  # 추석 다음날
+    "2027-10-03",  # 개천절
+    "2027-10-04",  # 개천절 대체 휴일
+    "2027-10-09",  # 한글날
+    "2027-10-11",  # 한글날 대체 휴일
+    "2027-12-25",  # 기독탄신일
+    "2027-12-27",  # 기독탄신일 대체 휴일
+    # 2028
+    "2028-01-01",  # 신정연휴
+    "2028-01-26",  # 설날 전날
+    "2028-01-27",  # 설날
+    "2028-01-28",  # 설날 다음날
+    "2028-03-01",  # 삼일절
+    "2028-04-12",  # 국회의원 선거일
+    "2028-05-02",  # 부처님오신날
+    "2028-05-05",  # 어린이날
+    "2028-06-06",  # 현충일
+    "2028-08-15",  # 광복절
+    "2028-10-02",  # 추석 전날
+    "2028-10-03",  # 개천절; 추석
+    "2028-10-04",  # 추석 다음날
+    "2028-10-05",  # 추석 대체 휴일
+    "2028-10-09",  # 한글날
+    "2028-12-25",  # 기독탄신일
+))
+HOLIDAYS_LAST_YEAR = 2028
+HOLIDAYS_EXTRA_FILE = APP_DIR / "holidays.txt"
+
+def _extra_holidays():
+    """holidays.txt 의 날짜들. 파일이 없거나 줄이 잘못돼도 그 줄만 건너뛰고 자동 출근 체크는 계속 돈다."""
+    days = set()
+    try:
+        text = HOLIDAYS_EXTRA_FILE.read_text(encoding="utf-8-sig")
+    except OSError:
+        return days
+    for line in text.splitlines():
+        line = line.split("#", 1)[0].strip()
+        if not line:
+            continue
+        try:
+            days.add(dt.date.fromisoformat(line))
+        except ValueError:
+            _log_change("holidays", "holidays.txt 날짜 형식 오류 (무시함): " + line)
+    return days
+
+def is_holiday(day):
+    """day(날짜)가 공휴일이거나 holidays.txt 에 적힌 날이면 True."""
+    return day.isoformat() in HOLIDAYS_BUILTIN or day in _extra_holidays()
+
 DAILY_POLL_SEC = 600
 
 def _daily_checkin_loop(sleep=time.sleep, once=False):
@@ -1109,6 +1197,14 @@ def _boot_checkin_worker(sleep=time.sleep):
     if dt.datetime.now().weekday() >= 5:
         _log_change("boot", "자동 출근 체크 건너뜀: 주말(토/일)")
         return
+    # 공휴일(대체공휴일 포함)과 holidays.txt 에 적은 날도 건너뛴다. 수동 '지금 출근 체크'는 그대로 쓸 수 있다.
+    today = dt.datetime.now().date()
+    if is_holiday(today):
+        _log_change("boot", "자동 출근 체크 건너뜀: 공휴일/휴무일 (%s)" % today.isoformat())
+        return
+    if today.year > HOLIDAYS_LAST_YEAR:
+        _log_change("holidays", "공휴일 목록이 %d년까지만 들어 있어 이 해의 공휴일은 모릅니다. 앱을 업데이트하거나 holidays.txt 에 적어 주세요."
+                    % HOLIDAYS_LAST_YEAR)
     # 10분마다 도는 루프라서 07:30이 지나면 자동으로 다음 바퀴에 출근 체크가 된다(07:30~07:40 사이).
     # 수동 '지금 출근 체크' 버튼은 이 함수를 거치지 않으므로 시각 제한이 없다.
     if dt.datetime.now().time() < AUTO_CHECKIN_EARLIEST:
